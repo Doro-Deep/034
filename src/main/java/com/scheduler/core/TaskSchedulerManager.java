@@ -4,6 +4,8 @@ import com.scheduler.entity.SchedulerTask;
 import lombok.extern.slf4j.Slf4j;
 import org.quartz.*;
 import org.quartz.impl.matchers.GroupMatcher;
+import org.redisson.api.RLock;
+import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
@@ -11,11 +13,14 @@ import javax.annotation.PostConstruct;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * 任务调度管理器
  * 负责任务的注册、启动、停止、暂停、恢复等核心调度功能
  * 基于 Quartz 调度框架实现
+ * 支持分布式锁，保证高并发下的操作原子性
  * 
  * @author scheduler
  * @version 1.0.0
@@ -26,6 +31,72 @@ public class TaskSchedulerManager {
 
     @Autowired
     private Scheduler scheduler;
+
+    @Autowired(required = false)
+    private RedissonClient redissonClient;
+
+    /**
+     * 锁等待时间（秒）
+     */
+    private static final long LOCK_WAIT_TIME = 3;
+
+    /**
+     * 锁持有时间（秒）
+     */
+    private static final long LOCK_LEASE_TIME = 30;
+
+    /**
+     * 执行带锁的操作
+     * 
+     * @param lockKey 锁的 Key
+     * @param action 要执行的操作
+     * @param <T> 返回值类型
+     * @return 操作结果
+     */
+    private <T> T executeWithLock(String lockKey, Supplier<T> action) {
+        // 如果没有 Redisson 客户端，直接执行（非分布式环境）
+        if (redissonClient == null) {
+            log.warn("Redisson 客户端未配置，不使用分布式锁");
+            return action.get();
+        }
+
+        RLock lock = redissonClient.getLock(lockKey);
+        boolean acquired = false;
+
+        try {
+            // 尝试获取锁
+            acquired = lock.tryLock(LOCK_WAIT_TIME, LOCK_LEASE_TIME, TimeUnit.SECONDS);
+            
+            if (!acquired) {
+                log.error("获取分布式锁失败，lockKey: {}", lockKey);
+                throw new RuntimeException("获取分布式锁失败，操作被拒绝");
+            }
+
+            log.debug("获取分布式锁成功，lockKey: {}", lockKey);
+            return action.get();
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("获取分布式锁被中断，lockKey: {}", lockKey, e);
+            throw new RuntimeException("获取分布式锁被中断", e);
+        } finally {
+            if (acquired && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+                log.debug("释放分布式锁成功，lockKey: {}", lockKey);
+            }
+        }
+    }
+
+    /**
+     * 生成任务调度锁的 Key
+     * 
+     * @param taskName 任务名称
+     * @param taskGroup 任务组
+     * @return 锁的 Key
+     */
+    private String getSchedulerLockKey(String taskName, String taskGroup) {
+        return TaskConstants.LockKeyPrefix.TASK_SCHEDULER + taskGroup + ":" + taskName;
+    }
 
     /**
      * 初始化方法
@@ -46,28 +117,46 @@ public class TaskSchedulerManager {
     }
 
     /**
-     * 创建并启动任务
+     * 创建并启动任务（原子操作，带分布式锁）
+     * 检查任务是否存在 -> 如果存在则删除 -> 创建新任务
+     * 整个操作在分布式锁保护下执行，避免高并发下的重复创建或丢失
      * 
      * @param task 任务信息
      * @return 是否成功
      */
     public boolean createAndStartTask(SchedulerTask task) {
-        try {
-            // 构建 JobDetail
-            JobDetail jobDetail = buildJobDetail(task);
-            
-            // 构建 Trigger
-            Trigger trigger = buildTrigger(task);
-            
-            // 调度任务
-            scheduler.scheduleJob(jobDetail, trigger);
-            
-            log.info("任务调度成功，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
-            return true;
-        } catch (SchedulerException e) {
-            log.error("任务调度失败，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup(), e);
-            return false;
-        }
+        String lockKey = getSchedulerLockKey(task.getTaskName(), task.getTaskGroup());
+        
+        return executeWithLock(lockKey, () -> {
+            try {
+                // 检查任务是否已存在
+                JobKey jobKey = JobKey.jobKey(task.getTaskName(), task.getTaskGroup());
+                boolean exists = scheduler.checkExists(jobKey);
+                
+                // 如果存在，先删除旧的任务
+                if (exists) {
+                    log.warn("任务已存在，先删除旧任务，任务名称：{}，任务组：{}", 
+                            task.getTaskName(), task.getTaskGroup());
+                    scheduler.pauseJob(jobKey);
+                    scheduler.deleteJob(jobKey);
+                }
+                
+                // 构建 JobDetail
+                JobDetail jobDetail = buildJobDetail(task);
+                
+                // 构建 Trigger
+                Trigger trigger = buildTrigger(task);
+                
+                // 调度任务
+                scheduler.scheduleJob(jobDetail, trigger);
+                
+                log.info("任务调度成功，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
+                return true;
+            } catch (SchedulerException e) {
+                log.error("任务调度失败，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup(), e);
+                return false;
+            }
+        });
     }
 
     /**
@@ -107,28 +196,105 @@ public class TaskSchedulerManager {
     }
 
     /**
-     * 删除任务
+     * 删除任务（带分布式锁）
      * 
      * @param task 任务信息
      * @return 是否成功
      */
     public boolean deleteTask(SchedulerTask task) {
-        try {
-            JobKey jobKey = JobKey.jobKey(task.getTaskName(), task.getTaskGroup());
-            // 先暂停任务
-            scheduler.pauseJob(jobKey);
-            // 删除任务
-            boolean deleted = scheduler.deleteJob(jobKey);
-            if (deleted) {
-                log.info("任务删除成功，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
-            } else {
-                log.warn("任务删除失败（可能不存在），任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
+        String lockKey = getSchedulerLockKey(task.getTaskName(), task.getTaskGroup());
+        
+        return executeWithLock(lockKey, () -> {
+            try {
+                JobKey jobKey = JobKey.jobKey(task.getTaskName(), task.getTaskGroup());
+                // 先暂停任务
+                scheduler.pauseJob(jobKey);
+                // 删除任务
+                boolean deleted = scheduler.deleteJob(jobKey);
+                if (deleted) {
+                    log.info("任务删除成功，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
+                } else {
+                    log.warn("任务删除失败（可能不存在），任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
+                }
+                return deleted;
+            } catch (SchedulerException e) {
+                log.error("任务删除失败，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup(), e);
+                return false;
             }
-            return deleted;
-        } catch (SchedulerException e) {
-            log.error("任务删除失败，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup(), e);
-            return false;
-        }
+        });
+    }
+
+    /**
+     * 从调度器中删除任务（不更新数据库状态）
+     * 用于 stopTask 操作，只停止调度器中的任务
+     * 
+     * @param taskName 任务名称
+     * @param taskGroup 任务组
+     * @return 是否成功
+     */
+    public boolean deleteTaskFromScheduler(String taskName, String taskGroup) {
+        String lockKey = getSchedulerLockKey(taskName, taskGroup);
+        
+        return executeWithLock(lockKey, () -> {
+            try {
+                JobKey jobKey = JobKey.jobKey(taskName, taskGroup);
+                boolean exists = scheduler.checkExists(jobKey);
+                if (!exists) {
+                    log.warn("任务不存在于调度器中，无需删除，任务名称：{}，任务组：{}", taskName, taskGroup);
+                    return true;
+                }
+                // 先暂停任务
+                scheduler.pauseJob(jobKey);
+                // 删除任务
+                boolean deleted = scheduler.deleteJob(jobKey);
+                if (deleted) {
+                    log.info("从调度器删除任务成功，任务名称：{}，任务组：{}", taskName, taskGroup);
+                }
+                return deleted;
+            } catch (SchedulerException e) {
+                log.error("从调度器删除任务失败，任务名称：{}，任务组：{}", taskName, taskGroup, e);
+                return false;
+            }
+        });
+    }
+
+    /**
+     * 仅创建任务到调度器（不检查是否存在，不更新数据库状态）
+     * 用于 runTaskNow 的临时创建，只创建不更新状态
+     * 
+     * @param task 任务信息
+     * @return 是否成功
+     */
+    public boolean createTaskToSchedulerOnly(SchedulerTask task) {
+        String lockKey = getSchedulerLockKey(task.getTaskName(), task.getTaskGroup());
+        
+        return executeWithLock(lockKey, () -> {
+            try {
+                JobKey jobKey = JobKey.jobKey(task.getTaskName(), task.getTaskGroup());
+                boolean exists = scheduler.checkExists(jobKey);
+                
+                if (exists) {
+                    log.info("任务已存在于调度器中，无需重复创建，任务名称：{}，任务组：{}", 
+                            task.getTaskName(), task.getTaskGroup());
+                    return true;
+                }
+                
+                // 构建 JobDetail
+                JobDetail jobDetail = buildJobDetail(task);
+                
+                // 构建 Trigger
+                Trigger trigger = buildTrigger(task);
+                
+                // 调度任务
+                scheduler.scheduleJob(jobDetail, trigger);
+                
+                log.info("创建任务到调度器成功（临时），任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup());
+                return true;
+            } catch (SchedulerException e) {
+                log.error("创建任务到调度器失败，任务名称：{}，任务组：{}", task.getTaskName(), task.getTaskGroup(), e);
+                return false;
+            }
+        });
     }
 
     /**

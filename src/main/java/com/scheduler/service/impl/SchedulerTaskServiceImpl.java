@@ -66,6 +66,8 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
 
     /**
      * 启动任务
+     * 职责：将任务加入调度器，并更新数据库状态为 RUNNING
+     * 说明：createAndStartTask 内部已包含分布式锁保护，确保检查-删除-创建的原子性
      * 
      * @param taskId 任务ID
      * @return 是否成功
@@ -86,14 +88,8 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
             return true;
         }
         
-        // 检查任务是否已存在于调度器中
-        boolean exists = taskSchedulerManager.checkTaskExists(task.getTaskName(), task.getTaskGroup());
-        if (exists) {
-            // 如果存在，先删除旧的任务
-            taskSchedulerManager.deleteTask(task);
-        }
-        
-        // 创建并启动任务
+        // 创建并启动任务（内部已加分布式锁，确保原子性）
+        // createAndStartTask 会自动：检查是否存在 -> 存在则删除 -> 创建新任务
         boolean success = taskSchedulerManager.createAndStartTask(task);
         if (!success) {
             log.error("创建并启动任务失败，任务ID：{}", taskId);
@@ -111,6 +107,8 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
 
     /**
      * 停止任务
+     * 职责：从调度器中移除任务，并更新数据库状态为 STOPPED
+     * 说明：使用 deleteTaskFromScheduler 只从调度器删除，不影响其他逻辑
      * 
      * @param taskId 任务ID
      * @return 是否成功
@@ -131,10 +129,14 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
             return true;
         }
         
-        // 暂停并删除任务
-        boolean success = taskSchedulerManager.deleteTask(task);
-        if (!success) {
-            log.warn("删除任务失败，可能任务已不存在，任务ID：{}", taskId);
+        // 从调度器中删除任务（只操作调度器，不更新数据库状态）
+        // 使用 deleteTaskFromScheduler，内部已加分布式锁
+        boolean schedulerDeleted = taskSchedulerManager.deleteTaskFromScheduler(
+                task.getTaskName(), task.getTaskGroup());
+        
+        if (!schedulerDeleted) {
+            log.warn("从调度器删除任务失败或任务已不存在，任务ID：{}", taskId);
+            // 即使调度器删除失败，仍继续更新数据库状态，保持状态一致性
         }
         
         // 更新任务状态为停止
@@ -148,11 +150,15 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
 
     /**
      * 立即执行任务
+     * 职责：立即触发一次任务执行
+     * 重要：如果任务不在调度器中，会先启动任务（更新数据库状态为 RUNNING），确保状态一致
+     * 避免：临时创建到调度器但不更新数据库状态，导致后续状态不一致
      * 
      * @param taskId 任务ID
      * @return 是否成功
      */
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public boolean runTaskNow(Long taskId) {
         // 获取任务信息
         SchedulerTask task = this.getById(taskId);
@@ -162,12 +168,43 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
         }
         
         // 检查任务是否已存在于调度器中
-        boolean exists = taskSchedulerManager.checkTaskExists(task.getTaskName(), task.getTaskGroup());
-        if (!exists) {
-            // 如果不存在，先创建任务
+        boolean existsInScheduler = taskSchedulerManager.checkTaskExists(task.getTaskName(), task.getTaskGroup());
+        boolean isRunningInDb = task.getStatus() == TaskConstants.TaskStatus.RUNNING;
+        
+        // 状态不一致检查和修复
+        if (isRunningInDb && !existsInScheduler) {
+            // 数据库状态是 RUNNING，但调度器中不存在任务
+            // 这种情况可能是调度器重启或其他异常导致的
+            // 需要重新创建任务到调度器
+            log.warn("检测到状态不一致：数据库状态为 RUNNING，但调度器中不存在任务，任务ID：{}", taskId);
             boolean created = taskSchedulerManager.createAndStartTask(task);
             if (!created) {
-                log.error("创建任务失败，任务ID：{}", taskId);
+                log.error("修复状态不一致失败，无法创建任务到调度器，任务ID：{}", taskId);
+                return false;
+            }
+            log.info("状态不一致已修复，任务已重新创建到调度器，任务ID：{}", taskId);
+        } else if (!isRunningInDb) {
+            // 数据库状态不是 RUNNING
+            if (existsInScheduler) {
+                // 调度器中存在任务，但数据库状态不是 RUNNING
+                // 这种情况也属于状态不一致，需要清理调度器中的任务
+                log.warn("检测到状态不一致：数据库状态不是 RUNNING，但调度器中存在任务，任务ID：{}", taskId);
+                taskSchedulerManager.deleteTaskFromScheduler(task.getTaskName(), task.getTaskGroup());
+                log.info("状态不一致已修复，已从调度器删除任务，任务ID：{}", taskId);
+            }
+            
+            // 用户想立即执行任务，但任务未启动
+            // 方案：先启动任务（更新数据库状态为 RUNNING，创建到调度器），然后立即执行
+            // 这样可以确保：
+            // 1. 数据库状态和调度器状态一致
+            // 2. 任务会被正常调度
+            // 3. 用户可以看到任务是 RUNNING 状态
+            log.info("任务未启动，先启动任务再立即执行，任务ID：{}", taskId);
+            
+            // 启动任务（会更新数据库状态为 RUNNING，并创建到调度器）
+            boolean started = this.startTask(taskId);
+            if (!started) {
+                log.error("启动任务失败，无法立即执行，任务ID：{}", taskId);
                 return false;
             }
         }
@@ -227,6 +264,10 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
 
     /**
      * 删除任务（物理删除）
+     * 职责：从调度器中移除任务（如果存在），并从数据库中物理删除任务
+     * 与 stopTask 的区别：
+     * - stopTask：只停止调度，任务仍在数据库中，状态为 STOPPED
+     * - deleteTask：彻底删除，调度器和数据库中都不存在
      * 
      * @param taskId 任务ID
      * @return 是否成功
@@ -241,18 +282,17 @@ public class SchedulerTaskServiceImpl extends ServiceImpl<SchedulerTaskMapper, S
             return false;
         }
         
-        // 先停止任务
-        if (task.getStatus() == TaskConstants.TaskStatus.RUNNING) {
-            boolean stopped = this.stopTask(taskId);
-            if (!stopped) {
-                log.warn("停止任务失败，继续执行删除操作，任务ID：{}", taskId);
-            }
+        // 从调度器中删除任务（如果存在）
+        // 注意：不调用 stopTask，因为 stopTask 会更新数据库状态为 STOPPED
+        // 而我们要的是彻底删除，不是停止
+        boolean schedulerDeleted = taskSchedulerManager.deleteTaskFromScheduler(
+                task.getTaskName(), task.getTaskGroup());
+        
+        if (!schedulerDeleted) {
+            log.warn("从调度器删除任务失败或任务已不存在，继续执行数据库删除，任务ID：{}", taskId);
         }
         
-        // 从调度器中删除任务
-        taskSchedulerManager.deleteTask(task);
-        
-        // 物理删除任务
+        // 物理删除任务（从数据库删除）
         boolean success = this.removeById(taskId);
         
         if (success) {
