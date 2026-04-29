@@ -1,0 +1,119 @@
+server:
+  port: 8080
+
+spring:
+  # 应用名称
+  application:
+    name: distributed-task-scheduler
+  
+  # 数据源配置
+  datasource:
+    url: jdbc:mysql://localhost:3306/task_scheduler?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      minimum-idle: 5
+      maximum-pool-size: 20
+      idle-timeout: 30000
+      pool-name: TaskSchedulerHikariCP
+      max-lifetime: 1800000
+      connection-timeout: 30000
+  
+  # Redis 配置（用于分布式锁和缓存）
+  redis:
+    host: localhost
+    port: 6379
+    password: 
+    database: 0
+    timeout: 10000ms
+    lettuce:
+      pool:
+        max-active: 8
+        max-wait: -1ms
+        max-idle: 8
+        min-idle: 0
+  
+  # Quartz 配置
+  quartz:
+    job-store-type: jdbc
+    jdbc:
+      initialize-schema: never
+    properties:
+      org:
+        quartz:
+          scheduler:
+            instanceName: DistributedTaskScheduler
+            instanceId: AUTO
+          threadPool:
+            class: org.quartz.simpl.SimpleThreadPool
+            threadCount: 10
+            threadPriority: 5
+            threadsInheritContextClassLoaderOfInitializingThread: true
+          jobStore:
+            class: org.springframework.scheduling.quartz.LocalDataSourceJobStore
+            driverDelegateClass: org.quartz.impl.jdbcjobstore.StdJDBCDelegate
+            tablePrefix: QRTZ_
+            isClustered: true
+            clusterCheckinInterval: 10000
+            useProperties: false
+            misfireThreshold: 60000
+  
+  # 邮件配置（用于告警通知）
+  mail:
+    host: smtp.qq.com
+    port: 587
+    username: your-email@qq.com
+    password: your-email-authorization-code
+    properties:
+      mail:
+        smtp:
+          auth: true
+          starttls:
+            enable: true
+
+# MyBatis-Plus 配置
+mybatis-plus:
+  mapper-locations: classpath:mapper/**/*.xml
+  type-aliases-package: com.scheduler.entity
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+  global-config:
+    db-config:
+      id-type: auto
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+# 任务调度平台自定义配置
+task-scheduler:
+  # 节点名称（用于集群部署）
+  node-name: node-1
+  # 任务执行线程池配置
+  thread-pool:
+    core-size: 5
+    max-size: 20
+    queue-capacity: 100
+    keep-alive-seconds: 60
+  # 失败重试配置
+  retry:
+    max-retry-count: 3
+    retry-interval-seconds: 60
+  # 日志保留天数
+  log-retention-days: 30
+  # 告警配置
+  alert:
+    # 是否启用告警
+    enabled: true
+    # 告警接收邮箱（多个用逗号分隔）
+    email-to: admin@example.com
+    # 告警阈值（连续失败次数）
+    failure-threshold: 3
+
+# 日志配置
+logging:
+  level:
+    com.scheduler: debug
+    org.quartz: info
+    org.springframework.security: info
